@@ -14,8 +14,13 @@
  *     descriptors forever, so the output is continuous with zero CPU load.
  *     Any gap or stall in the stream shows up as a phase jump.
  *
- * Press BOOT (GPIO9) to step to the next test. Each step is logged on the
- * console with the clock settings and what to look for.
+ * Press BOOT (GPIO9), or use the web page, to step to the next test. Each
+ * step is logged on the console with the clock settings and what to look for.
+ *
+ * Wi-Fi: the board also runs a SoftAP with a throughput endpoint (see
+ * wifi_test.c), so Wi-Fi can be measured with the transmitter off (step 1)
+ * and at each rate. On the ESP8266 the transmitter's own spurs made Wi-Fi
+ * slow or unusable (cnlohr/channel3 issues #9 and #27).
  *
  * Pins:
  *   DATA_GPIO  - the bitstream (attach the antenna / scope / SDR here)
@@ -34,6 +39,7 @@
 #include "soc/i2s_struct.h"
 #include "esp_log.h"
 #include "esp_check.h"
+#include "wifi_test.h"
 
 #define DATA_GPIO       2
 #define BCLK_GPIO       3
@@ -50,7 +56,7 @@
 
 static const char *TAG = "c6rate";
 
-typedef enum { PAT_CARRIER, PAT_SQUARE, PAT_KEYED } pattern_t;
+typedef enum { PAT_OFF, PAT_CARRIER, PAT_SQUARE, PAT_KEYED } pattern_t;
 
 typedef struct {
     uint32_t mclk_div;   /* MCLK = 160 MHz / mclk_div (integer only) */
@@ -65,6 +71,7 @@ typedef struct {
  * experiment: if the measured BCLK doesn't match, that combination doesn't work.
  */
 static const test_step_t steps[] = {
+    { 0, 0, PAT_OFF,     "Transmitter off. Wi-Fi baseline: measure throughput and ping here first." },
     { 2, 4, PAT_SQUARE,  "20 Mbps baseline (driver-legal). Square: expect 10 MHz on DATA, 20 MHz on BCLK." },
     { 2, 2, PAT_SQUARE,  "40 Mbps, mclk_div 2 / bclk_div 2. Expect 20 MHz square, 40 MHz BCLK." },
     { 1, 2, PAT_SQUARE,  "80 Mbps via mclk_div 1 (out of driver spec). Expect 40 MHz square, 80 MHz BCLK." },
@@ -79,6 +86,11 @@ static const test_step_t steps[] = {
 #define NUM_STEPS (sizeof(steps) / sizeof(steps[0]))
 
 static i2s_chan_handle_t tx_chan;
+static volatile size_t cur_step;
+
+size_t step_count(void) { return NUM_STEPS; }
+size_t step_current(void) { return cur_step; }
+const char *step_describe(size_t idx) { return idx < NUM_STEPS ? steps[idx].note : ""; }
 static uint8_t ring[RING_BYTES];
 
 /* Bits go out MSB first within each 32-bit word, words in memory order. */
@@ -140,13 +152,21 @@ static void apply_dividers(uint32_t mclk_div, uint32_t bclk_div)
 
 static esp_err_t start_step(const test_step_t *s)
 {
-    uint32_t bitrate = SRC_CLK_HZ / s->mclk_div / s->bclk_div;
-
     if (tx_chan) {
         i2s_channel_disable(tx_chan);
         i2s_del_channel(tx_chan);
         tx_chan = NULL;
     }
+    if (s->pattern == PAT_OFF) {
+        /* hold the RF pin low so it isn't floating as an antenna */
+        gpio_reset_pin(DATA_GPIO);
+        gpio_set_direction(DATA_GPIO, GPIO_MODE_OUTPUT);
+        gpio_set_level(DATA_GPIO, 0);
+        ESP_LOGI(TAG, "%s", s->note);
+        return ESP_OK;
+    }
+
+    uint32_t bitrate = SRC_CLK_HZ / s->mclk_div / s->bclk_div;
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = DESC_NUM;
@@ -205,23 +225,35 @@ void app_main(void)
     };
     gpio_config(&btn);
 
-    ESP_LOGI(TAG, "DATA on GPIO%d, BCLK on GPIO%d. Press BOOT to advance.", DATA_GPIO, BCLK_GPIO);
+    QueueHandle_t step_q = xQueueCreate(4, sizeof(size_t));
+    wifi_test_start(step_q);
+
+    ESP_LOGI(TAG, "DATA on GPIO%d, BCLK on GPIO%d. Press BOOT or use the web page to advance.",
+             DATA_GPIO, BCLK_GPIO);
 
     size_t idx = 0;
     for (;;) {
+        cur_step = idx;
         ESP_LOGI(TAG, "---- step %u/%u ----", (unsigned)(idx + 1), (unsigned)NUM_STEPS);
         if (start_step(&steps[idx]) != ESP_OK) {
             ESP_LOGE(TAG, "step failed to start");
         }
 
-        /* wait for a press and release (debounced) */
-        while (gpio_get_level(BUTTON_GPIO) == 1) {
-            vTaskDelay(pdMS_TO_TICKS(20));
+        /* wait for a button press (debounced) or a request from the web page */
+        for (;;) {
+            size_t req;
+            if (xQueueReceive(step_q, &req, pdMS_TO_TICKS(20)) == pdTRUE) {
+                idx = req % NUM_STEPS;
+                break;
+            }
+            if (gpio_get_level(BUTTON_GPIO) == 0) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                while (gpio_get_level(BUTTON_GPIO) == 0) {
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                }
+                idx = (idx + 1) % NUM_STEPS;
+                break;
+            }
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
-        while (gpio_get_level(BUTTON_GPIO) == 0) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-        }
-        idx = (idx + 1) % NUM_STEPS;
     }
 }
